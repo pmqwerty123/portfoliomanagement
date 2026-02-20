@@ -8,6 +8,20 @@ export default function PerformanceChart({ history = [], view = 'days', onViewCh
     if (nextView !== null) onViewChange(nextView);
   };
 
+  // Dynamic Domain Calculation: 
+  // We want to zoom in on the action, not show empty space down to $0
+  const yDomain = useMemo(() => {
+    if (!history || history.length === 0) return [0, 'auto'];
+    
+    const values = history.flatMap(d => [d.value, d.benchmark]);
+    const min = Math.min(...values);
+    const max = Math.max(...values);
+    
+    // Add 2% padding to the top and bottom so lines don't touch the edges
+    const pad = (max - min) * 0.02;
+    return [Math.floor(min - pad), Math.ceil(max + pad)];
+  }, [history]);
+
   return (
     <Card className="lg:col-span-2 shadow-sm rounded-xl border border-gray-100">
       <CardContent>
@@ -33,14 +47,45 @@ export default function PerformanceChart({ history = [], view = 'days', onViewCh
                 </linearGradient>
               </defs>
               <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#F3F4F6" />
-              <XAxis dataKey="name" axisLine={false} tickLine={false} tick={{fill: '#94A3B8', fontSize: 11}} minTickGap={view === 'days' ? 45 : 10} />
-              <YAxis axisLine={false} tickLine={false} tick={{fill: '#94A3B8', fontSize: 11}} tickFormatter={(v) => `$${(v/1000).toFixed(0)}k`} />
+              <XAxis 
+                dataKey="name" 
+                axisLine={false} 
+                tickLine={false} 
+                tick={{fill: '#94A3B8', fontSize: 11}} 
+                minTickGap={view === 'days' ? 45 : 10} 
+              />
+              <YAxis 
+                domain={['dataMin - 1000', 'dataMax + 1000']} // This creates the dynamic zoom
+                allowDataOverflow={false}
+                axisLine={false} 
+                tickLine={false} 
+                tick={{fill: '#94A3B8', fontSize: 11}} 
+                tickFormatter={(v) => `$${(v/1000).toFixed(1)}k`} 
+              />
               <Tooltip 
                 contentStyle={{borderRadius: '12px', border: 'none', boxShadow: '0 10px 15px -3px rgba(0,0,0,0.1)'}}
                 formatter={(val, name) => [`$${val.toLocaleString()}`, name === 'value' ? 'Portfolio' : 'S&P 500']}
               />
-              <Area type="monotone" dataKey="benchmark" stroke="#F59E0B" strokeWidth={2} fillOpacity={1} fill="url(#colorBench)" name="benchmark" />
-              <Area type="monotone" dataKey="value" stroke="#0F172A" strokeWidth={3} fillOpacity={1} fill="url(#colorValue)" name="value" />
+              <Area 
+                type="monotone" 
+                dataKey="benchmark" 
+                stroke="#F59E0B" 
+                strokeWidth={2} 
+                fillOpacity={1} 
+                fill="url(#colorBench)" 
+                name="benchmark" 
+                animationDuration={1000}
+              />
+              <Area 
+                type="monotone" 
+                dataKey="value" 
+                stroke="#0F172A" 
+                strokeWidth={3} 
+                fillOpacity={1} 
+                fill="url(#colorValue)" 
+                name="value" 
+                animationDuration={1000}
+              />
             </AreaChart>
           </ResponsiveContainer>
         </div>
