@@ -6,7 +6,7 @@ import joblib
 import os
 
 # ==========================================
-# 1. MODEL ARCHITECTURE EXTRACTION
+# 1. MODEL ARCHITECTURE
 # ==========================================
 class PositionalEncoding(nn.Module):
     def __init__(self, d_model, max_len=500):
@@ -41,17 +41,17 @@ class PatchTST(nn.Module):
         x = self.pos(x)
         x = self.encoder(x)
         x = x[:, -1, :]  # Take the last sequence output
-        x = self.head(x)
-        return x
-
+        return self.head(x)
 
 # ==========================================
 # 2. INFERENCE LOGIC
 # ==========================================
 def load_data(lookback=64):
     """
-    Loads the most recent data for the 10 assets to form the inference window.
+    Loads the processed log_returns from the ticker_data directory.
+    Enforces the EXACT column order the scaler was originally trained on.
     """
+    # Dictionary enforcing the exact training column order
     files = {
         "SPY": "SPY.csv", "QQQ": "QQQ.csv", "IWM": "IWM.csv",
         "GLD": "GLD.csv", "TLT": "TLT.csv", "IEF": "IEF.csv",
@@ -60,33 +60,28 @@ def load_data(lookback=64):
     }
     
     dfs = []
-    for name, path in files.items():
-        if os.path.exists(path):
-            df = pd.read_csv(path)
-            df.columns = [c.strip().lower().replace(' ', '_') for c in df.columns]
-            date_col = [c for c in df.columns if 'date' in c][0]
-            price_col = 'adj_close' if 'adj_close' in df.columns else 'close'
-            df[date_col] = pd.to_datetime(df[date_col])
-            df = df.set_index(date_col).sort_index()
-            dfs.append(df[[price_col]].rename(columns={price_col: name}))
+    for model_name, filename in files.items():
+        path = f"ticker_data/{filename}"
+        if not os.path.exists(path):
+            raise FileNotFoundError(f"Missing {path}. Did you run fetch_data.py?")
             
-    if not dfs:
-        raise FileNotFoundError("Market data CSVs not found.")
-
-    # Combine and calculate log returns
+        df = pd.read_csv(path, index_col='Date', parse_dates=True)
+        # Extract only the log_return column (which the model predicts)
+        dfs.append(df[['log_return']].rename(columns={'log_return': model_name}))
+            
+    # Combine and drop missing dates
     data = pd.concat(dfs, axis=1, join='inner').dropna()
-    log_ret = np.log(data / data.shift(1)).dropna()
     
-    # We only need the last `LOOKBACK` days for inference
-    return log_ret.tail(lookback)
+    # Return the last `LOOKBACK` days for inference
+    return data.tail(lookback)
 
 
-def run_inference(model_path="best_patchtst.pt", scaler_path="scaler.pkl", lookback=64):
+def run_inference(model_path="best.pt", scaler_path="scaler.pkl", lookback=64):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Using device: {device}")
 
     # 1. Load recent market data
-    print("Loading recent market data...")
+    print("Loading engineered market data...")
     recent_log_returns = load_data(lookback=lookback)
     asset_names = recent_log_returns.columns.tolist()
     num_assets = len(asset_names)
@@ -95,10 +90,8 @@ def run_inference(model_path="best_patchtst.pt", scaler_path="scaler.pkl", lookb
         raise ValueError(f"Not enough data. Need {lookback} days, but got {len(recent_log_returns)}.")
 
     # 2. Load the saved StandardScaler
-    # Note: Ensure you saved it during training using: joblib.dump(scaler, 'scaler.pkl')
     if not os.path.exists(scaler_path):
-        raise FileNotFoundError(f"Scaler file '{scaler_path}' not found. Please save it in your training script.")
-    
+        raise FileNotFoundError(f"Scaler file '{scaler_path}' not found.")
     scaler = joblib.load(scaler_path)
     
     # 3. Scale the input data
@@ -114,7 +107,7 @@ def run_inference(model_path="best_patchtst.pt", scaler_path="scaler.pkl", lookb
     model.eval()
 
     # 6. Run Forward Pass
-    print("Running inference...")
+    print("Running AI inference...")
     with torch.no_grad():
         mu_scaled = model(X_input).cpu().numpy()
 
@@ -123,25 +116,22 @@ def run_inference(model_path="best_patchtst.pt", scaler_path="scaler.pkl", lookb
     
     # 8. Format as a clean Pandas Series
     predictions = pd.Series(mu_hat, index=asset_names, name="Predicted_Mu")
-    
     return predictions
-
 
 # ==========================================
 # 3. EXECUTION
 # ==========================================
 if __name__ == "__main__":
     try:
-        # Run inference
-        predicted_returns = run_inference(model_path="best_patchtst.pt", scaler_path="scaler.pkl", lookback=64)
+        predicted_returns = run_inference(model_path="best.pt", scaler_path="scaler.pkl", lookback=64)
         
         print("\n=== Next Period Predicted Returns (Mu) ===")
         print(predicted_returns.round(6).sort_values(ascending=False))
         
-        # Save to CSV for your Java backtester or portfolio allocator
+        # Save to CSV for the Flask backend to pick up
         os.makedirs("saved_models", exist_ok=True)
         predicted_returns.to_csv("saved_models/patchtst_live_mu.csv")
-        print("\nPredictions saved to saved_models/patchtst_live_mu.csv")
+        print("\n✅ Predictions saved to saved_models/patchtst_live_mu.csv")
         
     except Exception as e:
-        print(f"Error during inference: {e}")
+        print(f"\n❌ Error during inference: {e}")
