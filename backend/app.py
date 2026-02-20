@@ -67,19 +67,14 @@ CACHE = {
     "latest_prices": None
 }
 
-# The tickers we fetch from Yahoo Finance
 ASSET_TICKERS = ['SPY', 'QQQ', 'IWM', 'GLD', 'TLT', 'IEF', 'LQD', 'VEA', 'VWO', 'BTC-USD']
-
-# The exact column order your AI model and scaler were trained on
 TRAINING_COLS = ['SPY', 'QQQ', 'IWM', 'GLD', 'TLT', 'IEF', 'LQD', 'VEA', 'VWO', 'BTC']
-
 LOOKBACK = 64
 
 # ==========================================
 # 3. LIVE DATA FETCH & AI INFERENCE ENGINE
 # ==========================================
 def run_live_inference():
-    """Fetches data, aligns columns, and runs PyTorch inference. Uses cache if already run today."""
     today = datetime.today().strftime("%Y-%m-%d")
     
     if CACHE["last_fetch_date"] == today and CACHE["predicted_mu"] is not None:
@@ -95,7 +90,6 @@ def run_live_inference():
     else:
         close_prices = raw_data.copy()
 
-    # Clean missing values
     close_prices = close_prices[ASSET_TICKERS].ffill().dropna()
     latest_prices = close_prices.iloc[-1].to_dict()
     
@@ -108,21 +102,20 @@ def run_live_inference():
 
     recent_log_returns = log_returns.tail(LOOKBACK).copy()
 
-    # --- RENAME FIX ---
-    # 2. Rename BTC-USD to BTC and align columns exactly for the scaler
+    # Rename BTC-USD to BTC
     recent_log_returns.rename(columns={'BTC-USD': 'BTC'}, inplace=True)
     recent_log_returns = recent_log_returns[TRAINING_COLS]
 
-    # 3. Load Scaler
+    # Load Scaler
     if not os.path.exists("scaler.pkl"):
-        raise FileNotFoundError("scaler.pkl is missing! Please place it in the same folder.")
+        raise FileNotFoundError("scaler.pkl is missing!")
     scaler = joblib.load("scaler.pkl")
     recent_scaled = scaler.transform(recent_log_returns)
 
-    # 4. Load Model & Predict
+    # Load Model & Predict
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     if not os.path.exists("best.pt"):
-        raise FileNotFoundError("best.pt is missing! Please place it in the same folder.")
+        raise FileNotFoundError("best.pt is missing!")
         
     model = PatchTST(input_dim=len(TRAINING_COLS)).to(device)
     model.load_state_dict(torch.load("best.pt", map_location=device))
@@ -135,13 +128,13 @@ def run_live_inference():
     mu_hat = scaler.inverse_transform(mu_scaled)[0]
     predicted_mu = pd.Series(mu_hat, index=TRAINING_COLS)
 
-    # 5. Rename BTC back to BTC-USD for the frontend dashboard
+    # Rename back to BTC-USD
     predicted_mu.rename({'BTC': 'BTC-USD'}, inplace=True)
 
-    # 6. Save to Cache
+    # Save to Cache
     CACHE["last_fetch_date"] = today
     CACHE["predicted_mu"] = predicted_mu
-    CACHE["historical_prices"] = close_prices.tail(252) # Keep last 1 year for backtest
+    CACHE["historical_prices"] = close_prices.tail(252) 
     CACHE["daily_returns"] = daily_returns.tail(252)
     CACHE["latest_prices"] = latest_prices
 
@@ -152,17 +145,14 @@ def run_live_inference():
 # 4. PORTFOLIO & BACKTEST CALCULATOR
 # ==========================================
 def generate_dashboard_data(risk_level, initial_investment):
-    # 1. Get Live AI Data
     mu_series, prices, daily_returns, latest_prices = run_live_inference()
 
-    # 2. Base Long-Only Weights (Clip negative predictions to 0)
     mu_pos = mu_series.clip(lower=0)
     if mu_pos.sum() == 0:
         weights = pd.Series(1.0 / len(mu_series), index=mu_series.index)
     else:
         weights = mu_pos / mu_pos.sum()
 
-    # 3. Apply Risk Strategy
     if risk_level == "careful":
         safe_bonds = ['TLT', 'IEF', 'LQD']
         weights = weights * 0.40
@@ -174,44 +164,42 @@ def generate_dashboard_data(risk_level, initial_investment):
         weights = pd.Series(0.0, index=mu_series.index)
         weights[top_3.index] = top_3 / top_3.sum()
 
-    # 4. Calculate REAL Historical Portfolio Value
     port_daily_returns = daily_returns.dot(weights)
     port_value = (1 + port_daily_returns).cumprod() * initial_investment
     spy_value = (1 + daily_returns['SPY']).cumprod() * initial_investment
 
-    # 5. Calculate REAL Risk Metrics
-    volatility = port_daily_returns.std() * np.sqrt(252)
-    sharpe = (port_daily_returns.mean() * 252) / (volatility + 1e-6)
+    volatility = float(port_daily_returns.std() * np.sqrt(252))
+    sharpe = float((port_daily_returns.mean() * 252) / (volatility + 1e-6))
     
     roll_max = port_value.cummax()
     drawdown = port_value / roll_max - 1.0
-    max_drawdown = drawdown.min()
+    max_drawdown = float(drawdown.min())
 
-    # 6. Returns Calculation Helper
     def calc_return(days):
         if len(port_value) > days:
-            return (port_value.iloc[-1] / port_value.iloc[-days] - 1) * 100
-        return (port_value.iloc[-1] / port_value.iloc[0] - 1) * 100
+            return float((port_value.iloc[-1] / port_value.iloc[-days] - 1) * 100)
+        return float((port_value.iloc[-1] / port_value.iloc[0] - 1) * 100)
 
     def calc_bench(days):
         if len(spy_value) > days:
-            return (spy_value.iloc[-1] / spy_value.iloc[-days] - 1) * 100
-        return (spy_value.iloc[-1] / spy_value.iloc[0] - 1) * 100
+            return float((spy_value.iloc[-1] / spy_value.iloc[-days] - 1) * 100)
+        return float((spy_value.iloc[-1] / spy_value.iloc[0] - 1) * 100)
 
     current_year = port_value.index[-1].year
     ytd_data = port_value[port_value.index.year == current_year]
     ytd_bench = spy_value[spy_value.index.year == current_year]
+
+    ytd_ret = float((port_value.iloc[-1] / ytd_data.iloc[0] - 1)*100) if not ytd_data.empty else 0.0
+    ytd_bench_ret = float((spy_value.iloc[-1] / ytd_bench.iloc[0] - 1)*100) if not ytd_bench.empty else 0.0
 
     real_returns = [
         {"name": "1M", "return": round(calc_return(21), 1), "benchmark": round(calc_bench(21), 1)},
         {"name": "3M", "return": round(calc_return(63), 1), "benchmark": round(calc_bench(63), 1)},
         {"name": "6M", "return": round(calc_return(126), 1), "benchmark": round(calc_bench(126), 1)},
         {"name": "1Y", "return": round(calc_return(252), 1), "benchmark": round(calc_bench(252), 1)},
-        {"name": "YTD", "return": round((port_value.iloc[-1] / ytd_data.iloc[0] - 1)*100, 1) if not ytd_data.empty else 0, 
-         "benchmark": round((spy_value.iloc[-1] / ytd_bench.iloc[0] - 1)*100, 1) if not ytd_bench.empty else 0},
+        {"name": "YTD", "return": round(ytd_ret, 1), "benchmark": round(ytd_bench_ret, 1)},
     ]
 
-    # 7. Generate Monthly History Chart Data
     try:
         monthly_port = port_value.resample('ME').last()
         monthly_spy = spy_value.resample('ME').last()
@@ -227,9 +215,9 @@ def generate_dashboard_data(risk_level, initial_investment):
             "benchmark": int(monthly_spy[date])
         })
 
-    # 8. Assemble Next.js JSON Payload
-    allocations_dict = (weights * 100).round(1).to_dict()
-    current_val = port_value.iloc[-1]
+    # FIX: Convert pandas series to dictionary of native Python floats to avoid JSON serializable error
+    allocations_dict = {k: float(v) for k, v in (weights * 100).round(1).items()}
+    current_val = float(port_value.iloc[-1])
     
     allocation_list = [
         {"name": k, "value": v, "amount": int(round(current_val * (v / 100)))}
@@ -248,32 +236,35 @@ def generate_dashboard_data(risk_level, initial_investment):
     for asset in allocation_list:
         ticker = asset["name"]
         alloc_amount = asset["amount"]
-        real_price = latest_prices.get(ticker, 1.0)
+        real_price = float(latest_prices.get(ticker, 1.0))
         actual_shares = int(alloc_amount / real_price)
+
+        # FIX: Ensure AI metric is a pure python float
+        perf_float = float(mu_series.get(ticker, 0.0) * 50 * 100)
 
         holdings.append({
             "ticker": ticker,
             "name": asset_names.get(ticker, "Asset"),
-            "alloc": asset["value"],
-            "perf": round(mu_series.get(ticker, 0.0) * 50 * 100, 1), # Annualized AI prediction
+            "alloc": float(asset["value"]),
+            "perf": round(perf_float, 1),
             "price": round(real_price, 2),
             "shares": actual_shares,
         })
 
     summary = {
         "totalValue": int(round(current_val)),
-        "roi": round((current_val - initial_investment) / initial_investment * 100, 1),
-        "volatility": round(volatility * 100, 1),
-        "sharpe": round(sharpe, 2),
+        "roi": float(round((current_val - initial_investment) / initial_investment * 100, 1)),
+        "volatility": float(round(volatility * 100, 1)),
+        "sharpe": float(round(sharpe, 2)),
         "cash": 1000,
         "invested": int(round(current_val - 1000)),
     }
 
     risk_metrics = {
-        "volatility": round(volatility * 100, 1),
-        "drawdown": round(max_drawdown * 100, 1),
-        "sharpe": round(sharpe, 2),
-        "var": round(volatility * 100 * 1.645, 1), 
+        "volatility": float(round(volatility * 100, 1)),
+        "drawdown": float(round(max_drawdown * 100, 1)),
+        "sharpe": float(round(sharpe, 2)),
+        "var": float(round(volatility * 100 * 1.645, 1)), 
         "beta": 1.0 
     }
 
