@@ -33,90 +33,54 @@ class PositionalEncoding(nn.Module):
         div_term = torch.exp(torch.arange(0, d_model, 2) * (-np.log(10000.0) / d_model))
         pe[:, 0::2] = torch.sin(position * div_term)
         pe[:, 1::2] = torch.cos(position * div_term)
-        self.pe = pe.unsqueeze(0)
+        self.register_buffer('pe', pe.unsqueeze(0))
         
     def forward(self, x):
-        return x + self.pe[:, :x.size(1)].to(x.device)
+        return x + self.pe[:, :x.size(1)]
 
 class PatchTST(nn.Module):
-    def __init__(self, input_dim, d_model=128, nhead=4, num_layers=3, dropout=0.1):
+    def __init__(self, input_dim):
         super().__init__()
-        self.proj = nn.Linear(input_dim, d_model)
-        self.pos = PositionalEncoding(d_model)
-        encoder_layer = nn.TransformerEncoderLayer(
-            d_model=d_model, nhead=nhead, dim_feedforward=256, dropout=dropout, batch_first=True
-        )
-        self.encoder = nn.TransformerEncoder(encoder_layer, num_layers=num_layers)
-        self.head = nn.Linear(d_model, input_dim)
+        self.proj = nn.Linear(input_dim, 128)
+        self.pos = PositionalEncoding(128)
+        encoder_layer = nn.TransformerEncoderLayer(128, 4, 256, 0.1, batch_first=True)
+        self.encoder = nn.TransformerEncoder(encoder_layer, 3)
+        self.head = nn.Linear(128, input_dim)
         
     def forward(self, x):
         x = self.proj(x)
         x = self.pos(x)
         x = self.encoder(x)
-        x = x[:, -1, :]  # Take the last sequence output
-        return self.head(x)
+        return self.head(x[:, -1, :])
 
 # ==========================================
 # 2. GLOBAL CACHE & CONSTANTS
 # ==========================================
-CACHE = {
-    "last_fetch_date": None,
-    "predicted_mu": None,
-    "historical_prices": None,
-    "daily_returns": None,
-    "latest_prices": None
-}
-
+CACHE = {"last_fetch_date": None, "predicted_mu": None, "historical_prices": None, "daily_returns": None, "latest_prices": None}
 ASSET_TICKERS = ['SPY', 'QQQ', 'IWM', 'GLD', 'TLT', 'IEF', 'LQD', 'VEA', 'VWO', 'BTC-USD']
 TRAINING_COLS = ['SPY', 'QQQ', 'IWM', 'GLD', 'TLT', 'IEF', 'LQD', 'VEA', 'VWO', 'BTC']
 LOOKBACK = 64
 
-# ==========================================
-# 3. LIVE DATA FETCH & AI INFERENCE ENGINE
-# ==========================================
 def run_live_inference():
     today = datetime.today().strftime("%Y-%m-%d")
-    
     if CACHE["last_fetch_date"] == today and CACHE["predicted_mu"] is not None:
         return CACHE["predicted_mu"], CACHE["historical_prices"], CACHE["daily_returns"], CACHE["latest_prices"]
 
-    print("Fetching live market data and running AI Inference...")
     start_date = (datetime.today() - timedelta(days=400)).strftime("%Y-%m-%d")
-    
-    # 1. Fetch Real Data
     raw_data = yf.download(ASSET_TICKERS, start=start_date, end=today, progress=False)
-    if isinstance(raw_data.columns, pd.MultiIndex):
-        close_prices = raw_data['Close'].copy()
-    else:
-        close_prices = raw_data.copy()
-
+    close_prices = raw_data['Close'].copy() if isinstance(raw_data.columns, pd.MultiIndex) else raw_data.copy()
     close_prices = close_prices[ASSET_TICKERS].ffill().dropna()
     latest_prices = close_prices.iloc[-1].to_dict()
     
-    # Calculate log returns for the AI
     log_returns = np.log(close_prices / close_prices.shift(1)).dropna()
     daily_returns = close_prices.pct_change().dropna()
     
-    if len(log_returns) < LOOKBACK:
-        raise ValueError(f"Not enough data fetched. Got {len(log_returns)} days.")
-
     recent_log_returns = log_returns.tail(LOOKBACK).copy()
-
-    # Rename BTC-USD to BTC
     recent_log_returns.rename(columns={'BTC-USD': 'BTC'}, inplace=True)
-    recent_log_returns = recent_log_returns[TRAINING_COLS]
-
-    # Load Scaler
-    if not os.path.exists("scaler.pkl"):
-        raise FileNotFoundError("scaler.pkl is missing!")
     scaler = joblib.load("scaler.pkl")
-    recent_scaled = scaler.transform(recent_log_returns)
+    recent_scaled = scaler.transform(recent_log_returns[TRAINING_COLS])
 
-    # Load Model & Predict
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    if not os.path.exists("best.pt"):
-        raise FileNotFoundError("best.pt is missing!")
-        
     model = PatchTST(input_dim=len(TRAINING_COLS)).to(device)
     model.load_state_dict(torch.load("best.pt", map_location=device))
     model.eval()
@@ -126,180 +90,129 @@ def run_live_inference():
         mu_scaled = model(X_input).cpu().numpy()
 
     mu_hat = scaler.inverse_transform(mu_scaled)[0]
-    predicted_mu = pd.Series(mu_hat, index=TRAINING_COLS)
+    predicted_mu = pd.Series(mu_hat, index=TRAINING_COLS).rename({'BTC': 'BTC-USD'})
 
-    # Rename back to BTC-USD
-    predicted_mu.rename({'BTC': 'BTC-USD'}, inplace=True)
-
-    # Save to Cache
-    CACHE["last_fetch_date"] = today
-    CACHE["predicted_mu"] = predicted_mu
-    CACHE["historical_prices"] = close_prices.tail(252) 
-    CACHE["daily_returns"] = daily_returns.tail(252)
-    CACHE["latest_prices"] = latest_prices
-
-    return predicted_mu, CACHE["historical_prices"], CACHE["daily_returns"], latest_prices
-
+    CACHE.update({"last_fetch_date": today, "predicted_mu": predicted_mu, "historical_prices": close_prices, "daily_returns": daily_returns, "latest_prices": latest_prices})
+    return predicted_mu, close_prices, daily_returns, latest_prices
 
 # ==========================================
-# 4. PORTFOLIO & BACKTEST CALCULATOR
+# 4. PORTFOLIO CALCULATOR (DAILY GRANULARITY)
 # ==========================================
 def generate_dashboard_data(risk_level, initial_investment):
     mu_series, prices, daily_returns, latest_prices = run_live_inference()
 
+    # --- DECISION MAKING ---
     mu_pos = mu_series.clip(lower=0)
-    if mu_pos.sum() == 0:
-        weights = pd.Series(1.0 / len(mu_series), index=mu_series.index)
-    else:
-        weights = mu_pos / mu_pos.sum()
+    recent_var = daily_returns.tail(LOOKBACK).var()
+    recent_std = daily_returns.tail(LOOKBACK).std()
 
     if risk_level == "careful":
-        safe_bonds = ['TLT', 'IEF', 'LQD']
-        weights = weights * 0.40
-        for bond in safe_bonds:
-            if bond in weights.index:
-                weights[bond] += (0.60 / len(safe_bonds))
+        raw_weights = mu_pos / (recent_var ** 1.5 + 1e-6)
     elif risk_level == "attack":
-        top_3 = weights.nlargest(3)
-        weights = pd.Series(0.0, index=mu_series.index)
-        weights[top_3.index] = top_3 / top_3.sum()
+        raw_weights = mu_pos / (recent_std + 1e-6)
+    else:
+        raw_weights = mu_pos / (recent_var + 1e-6)
 
-    port_daily_returns = daily_returns.dot(weights)
-    port_value = (1 + port_daily_returns).cumprod() * initial_investment
-    spy_value = (1 + daily_returns['SPY']).cumprod() * initial_investment
+    target_weights = raw_weights / raw_weights.sum() if raw_weights.sum() != 0 else pd.Series(1.0/len(mu_series), index=mu_series.index)
 
-    volatility = float(port_daily_returns.std() * np.sqrt(252))
-    sharpe = float((port_daily_returns.mean() * 252) / (volatility + 1e-6))
+    # --- CONTINUOUS HEDGING ---
+    safe_havens = ['TLT', 'IEF', 'GLD']
+    hedge_weights = pd.Series(0.0, index=target_weights.index)
+    hedge_weights[safe_havens] = 1.0 / len(safe_havens)
+
+    rolling_vol = daily_returns['SPY'].rolling(window=21).std() * np.sqrt(252)
+    stress_index = ((rolling_vol - rolling_vol.mean()) / rolling_vol.std()).fillna(0)
     
-    roll_max = port_value.cummax()
-    drawdown = port_value / roll_max - 1.0
-    max_drawdown = float(drawdown.min())
+    threshold = 0.5 if risk_level == "careful" else 1.5 if risk_level == "attack" else 1.0
+    hedge_ratio = (stress_index - threshold).clip(lower=0, upper=1.0)
+    
+    dynamic_weights = pd.DataFrame(index=daily_returns.index, columns=target_weights.index)
+    for asset in target_weights.index:
+        dynamic_weights[asset] = (1 - hedge_ratio) * target_weights[asset] + hedge_ratio * hedge_weights[asset]
 
-    def calc_return(days):
-        if len(port_value) > days:
-            return float((port_value.iloc[-1] / port_value.iloc[-days] - 1) * 100)
-        return float((port_value.iloc[-1] / port_value.iloc[0] - 1) * 100)
+    # Shift weights to avoid look-ahead bias
+    port_daily_ret = (daily_returns * dynamic_weights.shift(1)).sum(axis=1).tail(252)
+    spy_ret = daily_returns['SPY'].tail(252)
+    
+    port_value = (1 + port_daily_ret).cumprod() * initial_investment
+    spy_value = (1 + spy_ret).cumprod() * initial_investment
 
-    def calc_bench(days):
-        if len(spy_value) > days:
-            return float((spy_value.iloc[-1] / spy_value.iloc[-days] - 1) * 100)
-        return float((spy_value.iloc[-1] / spy_value.iloc[0] - 1) * 100)
-
-    current_year = port_value.index[-1].year
-    ytd_data = port_value[port_value.index.year == current_year]
-    ytd_bench = spy_value[spy_value.index.year == current_year]
-
-    ytd_ret = float((port_value.iloc[-1] / ytd_data.iloc[0] - 1)*100) if not ytd_data.empty else 0.0
-    ytd_bench_ret = float((spy_value.iloc[-1] / ytd_bench.iloc[0] - 1)*100) if not ytd_bench.empty else 0.0
-
-    real_returns = [
-        {"name": "1M", "return": round(calc_return(21), 1), "benchmark": round(calc_bench(21), 1)},
-        {"name": "3M", "return": round(calc_return(63), 1), "benchmark": round(calc_bench(63), 1)},
-        {"name": "6M", "return": round(calc_return(126), 1), "benchmark": round(calc_bench(126), 1)},
-        {"name": "1Y", "return": round(calc_return(252), 1), "benchmark": round(calc_bench(252), 1)},
-        {"name": "YTD", "return": round(ytd_ret, 1), "benchmark": round(ytd_bench_ret, 1)},
-    ]
-
-    try:
-        monthly_port = port_value.resample('ME').last()
-        monthly_spy = spy_value.resample('ME').last()
-    except Exception:
-        monthly_port = port_value.resample('M').last()
-        monthly_spy = spy_value.resample('M').last()
-
+    # --- DAILY CHART HISTORY (FIX) ---
+    # Instead of resampling to 'ME', we iterate through every daily point
     history = []
-    for date in monthly_port.index:
+    for date in port_value.index:
         history.append({
-            "name": date.strftime("%b '%y"),
-            "value": int(monthly_port[date]),
-            "benchmark": int(monthly_spy[date])
+            "name": date.strftime("%Y-%m-%d"),
+            "value": int(port_value[date]),
+            "benchmark": int(spy_value[date])
         })
 
-    # FIX: Convert pandas series to dictionary of native Python floats to avoid JSON serializable error
-    allocations_dict = {k: float(v) for k, v in (weights * 100).round(1).items()}
-    current_val = float(port_value.iloc[-1])
-    
-    allocation_list = [
-        {"name": k, "value": v, "amount": int(round(current_val * (v / 100)))}
-        for k, v in allocations_dict.items() if v > 0
-    ]
-    allocation_list.sort(key=lambda x: x["value"], reverse=True)
+    # Keep Allocation History monthly for readability
+    try:
+        monthly_weights = dynamic_weights.tail(252).resample('ME').last().dropna()
+    except:
+        monthly_weights = dynamic_weights.tail(252).resample('M').last().dropna()
 
-    asset_names = {
-        "SPY": "S&P 500 ETF", "QQQ": "Invesco QQQ", "IWM": "Russell 2000",
-        "VEA": "Vanguard Dev Mkts", "VWO": "Emerging Mkts", "TLT": "20+ Yr Treasury",
-        "IEF": "7-10 Yr Treasury", "LQD": "Inv Grade Corp Bond", "GLD": "SPDR Gold Shares",
-        "BTC-USD": "Bitcoin",
-    }
+    alloc_hist = []
+    for d in monthly_weights.index:
+        entry = {"date": d.strftime("%b '%y")}
+        entry.update({k: round(v*100, 1) for k, v in monthly_weights.loc[d].items() if v > 0.01})
+        alloc_hist.append(entry)
 
+    # --- RISK METRICS ---
+    max_drawdown = float(((port_value / port_value.cummax()) - 1.0).min())
+    covariance_matrix = np.cov(port_daily_ret, spy_ret)
+    beta = float(covariance_matrix[0, 1] / covariance_matrix[1, 1])
+    vol_annual = float(port_daily_ret.std() * np.sqrt(252))
+    var_95 = float(port_daily_ret.std() * 1.645)
+    sharpe = float((port_daily_ret.mean() * 252) / (vol_annual + 1e-6))
+
+    current_weights = dynamic_weights.iloc[-1]
     holdings = []
-    for asset in allocation_list:
-        ticker = asset["name"]
-        alloc_amount = asset["amount"]
-        real_price = float(latest_prices.get(ticker, 1.0))
-        actual_shares = int(alloc_amount / real_price)
-
-        # FIX: Ensure AI metric is a pure python float
-        perf_float = float(mu_series.get(ticker, 0.0) * 50 * 100)
-
-        holdings.append({
-            "ticker": ticker,
-            "name": asset_names.get(ticker, "Asset"),
-            "alloc": float(asset["value"]),
-            "perf": round(perf_float, 1),
-            "price": round(real_price, 2),
-            "shares": actual_shares,
-        })
-
-    summary = {
-        "totalValue": int(round(current_val)),
-        "roi": float(round((current_val - initial_investment) / initial_investment * 100, 1)),
-        "volatility": float(round(volatility * 100, 1)),
-        "sharpe": float(round(sharpe, 2)),
-        "cash": 1000,
-        "invested": int(round(current_val - 1000)),
-    }
-
-    risk_metrics = {
-        "volatility": float(round(volatility * 100, 1)),
-        "drawdown": float(round(max_drawdown * 100, 1)),
-        "sharpe": float(round(sharpe, 2)),
-        "var": float(round(volatility * 100 * 1.645, 1)), 
-        "beta": 1.0 
-    }
+    for ticker, weight in current_weights.items():
+        if weight > 0.01:
+            holdings.append({
+                "ticker": ticker,
+                "alloc": round(weight * 100, 1),
+                "price": round(float(latest_prices.get(ticker, 0)), 2),
+                "perf": round(float(mu_series.get(ticker, 0)) * 100, 1)
+            })
 
     return {
-        "summary": summary,
+        "summary": {
+            "totalValue": int(port_value.iloc[-1]), 
+            "volatility": round(vol_annual*100, 1), 
+            "roi": round(((port_value.iloc[-1]/initial_investment)-1)*100, 1),
+            "sharpe": round(sharpe, 2),
+            "cash": 1000,
+            "invested": int(port_value.iloc[-1] - 1000)
+        },
         "history": history,
-        "allocation": allocation_list,
-        "returns": real_returns,
+        "allocation": [{"name": k, "value": round(v*100, 1)} for k, v in current_weights.items() if v > 0.01],
+        "allocationHistory": alloc_hist,
         "holdings": holdings,
-        "riskMetrics": risk_metrics,
+        "returns": [
+            {"name": "1M", "return": round((port_value.iloc[-1]/port_value.iloc[-21]-1)*100, 1), "benchmark": round((spy_value.iloc[-1]/spy_value.iloc[-21]-1)*100, 1)},
+            {"name": "1Y", "return": round((port_value.iloc[-1]/port_value.iloc[0]-1)*100, 1), "benchmark": round((spy_value.iloc[-1]/spy_value.iloc[0]-1)*100, 1)}
+        ],
+        "riskMetrics": {
+            "drawdown": round(max_drawdown * 100, 1), 
+            "volatility": round(vol_annual * 100, 1),
+            "sharpe": round(sharpe, 2),
+            "beta": round(beta, 2),
+            "var": round(var_95 * 100, 1)
+        }
     }
-
-# ==========================================
-# 5. FLASK API ROUTES
-# ==========================================
-@app.route("/")
-def index():
-    return jsonify({"service": "portfolio-backend", "status": "ok"})
 
 @app.route("/api/dashboard")
 def dashboard():
-    initial_investment = request.args.get('investment', default=100000, type=int)
-    risk_level = request.args.get('risk', default='neutral', type=str)
-    
-    valid_risks = ["careful", "neutral", "attack"]
-    if risk_level not in valid_risks:
-        risk_level = "neutral"
-
     try:
-        data = generate_dashboard_data(risk_level, initial_investment)
-        return jsonify(data)
+        risk = request.args.get('risk', 'neutral')
+        inv = request.args.get('investment', 100000, type=int)
+        return jsonify(generate_dashboard_data(risk, inv))
     except Exception as e:
-        import traceback
-        traceback.print_exc()
+        import traceback; traceback.print_exc()
         return jsonify({"error": str(e)}), 500
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=5000, debug=True)
+    app.run(host="0.0.0.0", port=5000)
