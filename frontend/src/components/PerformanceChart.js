@@ -1,29 +1,46 @@
 import React from 'react';
-import { Card, CardContent, Typography } from '@mui/material';
+import { Card, CardContent, Typography, ToggleButton, ToggleButtonGroup, Box } from '@mui/material';
 import { AreaChart, Area, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer } from 'recharts';
 
-export default function PerformanceChart({ history }) {
+export default function PerformanceChart({ history = [], view = 'days', onViewChange }) {
+  
+  const handleToggle = (event, nextView) => {
+    if (nextView !== null) onViewChange(nextView);
+  };
+
   return (
     <Card className="lg:col-span-2 shadow-sm rounded-xl border border-gray-100">
       <CardContent>
-        <Typography variant="h6" className="font-bold mb-6">Portfolio Performance</Typography>
+        <Box display="flex" justifyContent="space-between" alignItems="center" mb={4}>
+          <Typography variant="h6" className="font-bold">Portfolio Performance</Typography>
+          <ToggleButtonGroup value={view} exclusive onChange={handleToggle} size="small" sx={{ height: 32 }}>
+            <ToggleButton value="days" sx={{ textTransform: 'none', px: 2 }}>Days</ToggleButton>
+            <ToggleButton value="months" sx={{ textTransform: 'none', px: 2 }}>Months</ToggleButton>
+          </ToggleButtonGroup>
+        </Box>
+
         <div className="h-[300px] w-full">
           <ResponsiveContainer width="100%" height="100%">
             <AreaChart data={history}>
               <defs>
                 <linearGradient id="colorValue" x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="5%" stopColor="#1F2937" stopOpacity={0.1}/>
-                  <stop offset="95%" stopColor="#1F2937" stopOpacity={0}/>
+                  <stop offset="5%" stopColor="#0F172A" stopOpacity={0.1}/>
+                  <stop offset="95%" stopColor="#0F172A" stopOpacity={0}/>
+                </linearGradient>
+                <linearGradient id="colorBench" x1="0" y1="0" x2="0" y2="1">
+                  <stop offset="5%" stopColor="#F59E0B" stopOpacity={0.1}/>
+                  <stop offset="95%" stopColor="#F59E0B" stopOpacity={0}/>
                 </linearGradient>
               </defs>
-              <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#E5E7EB" />
-              <XAxis dataKey="name" axisLine={false} tickLine={false} tick={{fill: '#9CA3AF'}} dy={10} />
-              <YAxis axisLine={false} tickLine={false} tick={{fill: '#9CA3AF'}} tickFormatter={(val) => `$${val/1000}k`} />
+              <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#F3F4F6" />
+              <XAxis dataKey="name" axisLine={false} tickLine={false} tick={{fill: '#94A3B8', fontSize: 11}} minTickGap={view === 'days' ? 45 : 10} />
+              <YAxis axisLine={false} tickLine={false} tick={{fill: '#94A3B8', fontSize: 11}} tickFormatter={(v) => `$${(v/1000).toFixed(0)}k`} />
               <Tooltip 
-                contentStyle={{borderRadius: '8px', border: 'none', boxShadow: '0 4px 12px rgba(0,0,0,0.1)'}}
-                formatter={(value) => [`$${value.toLocaleString()}`, 'Value']}
+                contentStyle={{borderRadius: '12px', border: 'none', boxShadow: '0 10px 15px -3px rgba(0,0,0,0.1)'}}
+                formatter={(val, name) => [`$${val.toLocaleString()}`, name === 'value' ? 'Portfolio' : 'S&P 500']}
               />
-              <Area type="monotone" dataKey="value" stroke="#1F2937" strokeWidth={2} fillOpacity={1} fill="url(#colorValue)" />
+              <Area type="monotone" dataKey="benchmark" stroke="#F59E0B" strokeWidth={2} fillOpacity={1} fill="url(#colorBench)" name="benchmark" />
+              <Area type="monotone" dataKey="value" stroke="#0F172A" strokeWidth={3} fillOpacity={1} fill="url(#colorValue)" name="value" />
             </AreaChart>
           </ResponsiveContainer>
         </div>

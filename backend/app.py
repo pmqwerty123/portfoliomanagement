@@ -33,6 +33,7 @@ class PositionalEncoding(nn.Module):
         div_term = torch.exp(torch.arange(0, d_model, 2) * (-np.log(10000.0) / d_model))
         pe[:, 0::2] = torch.sin(position * div_term)
         pe[:, 1::2] = torch.cos(position * div_term)
+        # Registering as buffer for correct state_dict loading
         self.register_buffer('pe', pe.unsqueeze(0))
         
     def forward(self, x):
@@ -54,7 +55,7 @@ class PatchTST(nn.Module):
         return self.head(x[:, -1, :])
 
 # ==========================================
-# 2. GLOBAL CACHE & CONSTANTS
+# 2. DATA & INFERENCE ENGINE
 # ==========================================
 CACHE = {"last_fetch_date": None, "predicted_mu": None, "historical_prices": None, "daily_returns": None, "latest_prices": None}
 ASSET_TICKERS = ['SPY', 'QQQ', 'IWM', 'GLD', 'TLT', 'IEF', 'LQD', 'VEA', 'VWO', 'BTC-USD']
@@ -75,8 +76,7 @@ def run_live_inference():
     log_returns = np.log(close_prices / close_prices.shift(1)).dropna()
     daily_returns = close_prices.pct_change().dropna()
     
-    recent_log_returns = log_returns.tail(LOOKBACK).copy()
-    recent_log_returns.rename(columns={'BTC-USD': 'BTC'}, inplace=True)
+    recent_log_returns = log_returns.tail(LOOKBACK).copy().rename(columns={'BTC-USD': 'BTC'})
     scaler = joblib.load("scaler.pkl")
     recent_scaled = scaler.transform(recent_log_returns[TRAINING_COLS])
 
@@ -96,111 +96,100 @@ def run_live_inference():
     return predicted_mu, close_prices, daily_returns, latest_prices
 
 # ==========================================
-# 4. PORTFOLIO CALCULATOR (DAILY GRANULARITY)
+# 3. CORE PORTFOLIO LOGIC
 # ==========================================
-def generate_dashboard_data(risk_level, initial_investment):
-    mu_series, prices, daily_returns, latest_prices = run_live_inference()
+def generate_dashboard_data(risk_level, initial_investment, view_type='days'):
+    mu_series, _, daily_returns, latest_prices = run_live_inference()
 
-    # --- DECISION MAKING ---
+    # --- AI DECISION MAKING ---
     mu_pos = mu_series.clip(lower=0)
     recent_var = daily_returns.tail(LOOKBACK).var()
     recent_std = daily_returns.tail(LOOKBACK).std()
 
     if risk_level == "careful":
         raw_weights = mu_pos / (recent_var ** 1.5 + 1e-6)
+        threshold = 0.5
     elif risk_level == "attack":
         raw_weights = mu_pos / (recent_std + 1e-6)
+        threshold = 1.5
     else:
         raw_weights = mu_pos / (recent_var + 1e-6)
+        threshold = 1.0
 
     target_weights = raw_weights / raw_weights.sum() if raw_weights.sum() != 0 else pd.Series(1.0/len(mu_series), index=mu_series.index)
 
-    # --- CONTINUOUS HEDGING ---
+    # --- DYNAMIC REGIME HEDGING (The "Safety Valve") ---
     safe_havens = ['TLT', 'IEF', 'GLD']
     hedge_weights = pd.Series(0.0, index=target_weights.index)
     hedge_weights[safe_havens] = 1.0 / len(safe_havens)
-
-    rolling_vol = daily_returns['SPY'].rolling(window=21).std() * np.sqrt(252)
-    stress_index = ((rolling_vol - rolling_vol.mean()) / rolling_vol.std()).fillna(0)
     
-    threshold = 0.5 if risk_level == "careful" else 1.5 if risk_level == "attack" else 1.0
+    # 
+    rolling_vol = daily_returns['SPY'].rolling(window=21).std() * np.sqrt(252)
+    stress_index = ((rolling_vol - rolling_vol.mean()) / (rolling_vol.std() + 1e-6)).fillna(0)
     hedge_ratio = (stress_index - threshold).clip(lower=0, upper=1.0)
     
     dynamic_weights = pd.DataFrame(index=daily_returns.index, columns=target_weights.index)
     for asset in target_weights.index:
         dynamic_weights[asset] = (1 - hedge_ratio) * target_weights[asset] + hedge_ratio * hedge_weights[asset]
 
-    # Shift weights to avoid look-ahead bias
     port_daily_ret = (daily_returns * dynamic_weights.shift(1)).sum(axis=1).tail(252)
     spy_ret = daily_returns['SPY'].tail(252)
-    
     port_value = (1 + port_daily_ret).cumprod() * initial_investment
     spy_value = (1 + spy_ret).cumprod() * initial_investment
+    
+    # Individual Asset Trends
+    asset_trends = (1 + daily_returns.tail(252)).cumprod() - 1
 
-    # --- DAILY CHART HISTORY (FIX) ---
-    # Instead of resampling to 'ME', we iterate through every daily point
-    history = []
-    for date in port_value.index:
-        history.append({
-            "name": date.strftime("%Y-%m-%d"),
-            "value": int(port_value[date]),
-            "benchmark": int(spy_value[date])
-        })
+    # --- RESAMPLING FOR FRONTEND VIEWS ---
+    if view_type == 'months':
+        try:
+            v_port = port_value.resample('ME').last().dropna()
+            v_spy = spy_value.resample('ME').last().dropna()
+            v_trends = asset_trends.resample('ME').last().dropna()
+        except:
+            v_port = port_value.resample('M').last().dropna()
+            v_spy = spy_value.resample('M').last().dropna()
+            v_trends = asset_trends.resample('M').last().dropna()
+        
+        history = [{"name": d.strftime("%b '%y"), "value": int(v_port[d]), "benchmark": int(v_spy[d])} for d in v_port.index]
+        trends_list = [{"name": d.strftime("%b '%y"), **{col: round(float(v_trends.loc[d, col]) * 100, 2) for col in v_trends.columns}} for d in v_trends.index]
+    else:
+        history = [{"name": d.strftime("%Y-%m-%d"), "value": int(port_value[d]), "benchmark": int(spy_value[d])} for d in port_value.index]
+        trends_list = [{"name": d.strftime("%Y-%m-%d"), **{col: round(float(asset_trends.loc[d, col]) * 100, 2) for col in asset_trends.columns}} for d in asset_trends.index]
 
-    # Keep Allocation History monthly for readability
-    try:
-        monthly_weights = dynamic_weights.tail(252).resample('ME').last().dropna()
-    except:
-        monthly_weights = dynamic_weights.tail(252).resample('M').last().dropna()
-
-    alloc_hist = []
-    for d in monthly_weights.index:
-        entry = {"date": d.strftime("%b '%y")}
-        entry.update({k: round(v*100, 1) for k, v in monthly_weights.loc[d].items() if v > 0.01})
-        alloc_hist.append(entry)
-
-    # --- RISK METRICS ---
-    max_drawdown = float(((port_value / port_value.cummax()) - 1.0).min())
-    covariance_matrix = np.cov(port_daily_ret, spy_ret)
-    beta = float(covariance_matrix[0, 1] / covariance_matrix[1, 1])
+    # --- PROFESSIONAL RISK METRICS ---
+    # 
     vol_annual = float(port_daily_ret.std() * np.sqrt(252))
-    var_95 = float(port_daily_ret.std() * 1.645)
     sharpe = float((port_daily_ret.mean() * 252) / (vol_annual + 1e-6))
+    max_dd = float(((port_value / port_value.cummax()) - 1.0).min())
+    beta = float(np.cov(port_daily_ret, spy_ret)[0, 1] / (np.var(spy_ret) + 1e-6))
 
     current_weights = dynamic_weights.iloc[-1]
-    holdings = []
-    for ticker, weight in current_weights.items():
-        if weight > 0.01:
-            holdings.append({
-                "ticker": ticker,
-                "alloc": round(weight * 100, 1),
-                "price": round(float(latest_prices.get(ticker, 0)), 2),
-                "perf": round(float(mu_series.get(ticker, 0)) * 100, 1)
-            })
 
     return {
         "summary": {
             "totalValue": int(port_value.iloc[-1]), 
             "volatility": round(vol_annual*100, 1), 
-            "roi": round(((port_value.iloc[-1]/initial_investment)-1)*100, 1),
+            "roi": round(((port_value.iloc[-1]/initial_investment)-1)*100, 1), 
             "sharpe": round(sharpe, 2),
-            "cash": 1000,
+            "cash": 1000, 
             "invested": int(port_value.iloc[-1] - 1000)
         },
         "history": history,
+        "trends": trends_list,
         "allocation": [{"name": k, "value": round(v*100, 1)} for k, v in current_weights.items() if v > 0.01],
-        "allocationHistory": alloc_hist,
-        "holdings": holdings,
+        "holdings": [{ "ticker": t, "alloc": round(w*100, 1), "price": round(float(latest_prices.get(t, 0)), 2), "perf": round(float(mu_series.get(t, 0))*100, 1)} 
+                    for t, w in current_weights.items() if w > 0.01],
         "returns": [
             {"name": "1M", "return": round((port_value.iloc[-1]/port_value.iloc[-21]-1)*100, 1), "benchmark": round((spy_value.iloc[-1]/spy_value.iloc[-21]-1)*100, 1)},
             {"name": "1Y", "return": round((port_value.iloc[-1]/port_value.iloc[0]-1)*100, 1), "benchmark": round((spy_value.iloc[-1]/spy_value.iloc[0]-1)*100, 1)}
         ],
         "riskMetrics": {
-            "drawdown": round(max_drawdown * 100, 1), 
+            "drawdown": round(max_dd * 100, 1), 
             "volatility": round(vol_annual * 100, 1),
-            "sharpe": round(sharpe, 2),
-            "beta": round(beta, 2),
-            "var": round(var_95 * 100, 1)
+            "sharpe": round(sharpe, 2), 
+            "beta": round(beta, 2), 
+            "var": round(vol_annual/np.sqrt(252)*1.645*100, 1)
         }
     }
 
@@ -209,7 +198,8 @@ def dashboard():
     try:
         risk = request.args.get('risk', 'neutral')
         inv = request.args.get('investment', 100000, type=int)
-        return jsonify(generate_dashboard_data(risk, inv))
+        view = request.args.get('view', 'days')
+        return jsonify(generate_dashboard_data(risk, inv, view))
     except Exception as e:
         import traceback; traceback.print_exc()
         return jsonify({"error": str(e)}), 500
