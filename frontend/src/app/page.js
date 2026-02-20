@@ -1,7 +1,6 @@
 'use client';
 
 import React, { useState, useEffect } from 'react';
-import { generateDashboardData } from '@/utils/mockData';
 import DashboardHeader from '@/components/DashboardHeader';
 import SummaryCards from '@/components/SummaryCards';
 import PerformanceChart from '@/components/PerformanceChart';
@@ -10,95 +9,75 @@ import ReturnsBarChart from '@/components/ReturnsBarChart';
 import MarketTrendsChart from '@/components/MarketTrendsChart';
 import HoldingsHeatmap from '@/components/HoldingsHeatmap';
 import RiskMetrics from '@/components/RiskMetrics';
-import { CircularProgress, Box } from '@mui/material';
-
-const BACKEND_URL = 'http://localhost:5000';
+import { CircularProgress, Box, Typography } from '@mui/material';
 
 export default function DashboardPage() {
   const [investment, setInvestment] = useState(100000);
   const [risk, setRisk] = useState('neutral');
   const [data, setData] = useState(null);
+  const [error, setError] = useState(false);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState(null);
 
-  // Fetch dashboard data
-  const fetchDashboard = async () => {
-    try {
+  // FETCH DATA FROM FLASK BACKEND
+  useEffect(() => {
+    const fetchDashboardData = async () => {
       setLoading(true);
-      setError(null);
-      const response = await fetch(`${BACKEND_URL}/api/dashboard`);
-      if (!response.ok) {
-        throw new Error(`API error: ${response.status}`);
-      }
-      const dashboardData = await response.json();
-      setData(dashboardData);
-    } catch (err) {
-      console.error('Failed to fetch dashboard:', err);
-      setError(err.message);
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  useEffect(() => {
-    fetchDashboard();
-  }, []);
-
-  // POST strategy changes to backend
-  useEffect(() => {
-    const postStrategy = async () => {
       try {
-        const response = await fetch(`${BACKEND_URL}/api/strategy`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            investment: investment,
-            risk: risk
-          })
-        });
+        setError(false);
+        // Call your Flask API with the current investment and risk state
+        const response = await fetch(`http://127.0.0.1:5000/api/dashboard?investment=${investment}&risk=${risk}`);
         
         if (!response.ok) {
-          const errorData = await response.json();
-          console.error('Strategy error:', errorData);
-        } else {
-          const result = await response.json();
-          console.log('Strategy saved:', result);
-          // refresh dashboard after successful strategy update
-          fetchDashboard();
+          throw new Error('Network response was not ok');
         }
+        
+        const result = await response.json();
+        setData(result);
       } catch (err) {
-        console.error('Failed to post strategy:', err);
+        console.error("Failed to fetch data from Flask:", err);
+        setError(true);
+      } finally {
+        setLoading(false);
       }
     };
 
-    postStrategy();
+    // Use a 500ms debounce timeout so we don't spam the Yahoo Finance API 
+    // while the user is typing their investment amount.
+    const timeout = setTimeout(() => {
+      fetchDashboardData();
+    }, 500);
+
+    return () => clearTimeout(timeout);
   }, [investment, risk]);
 
-  if (loading) {
-    return (
-      <Box className="min-h-screen flex items-center justify-center bg-white">
-        <CircularProgress style={{ color: '#0F172A' }} />
-      </Box>
-    );
-  }
-
+  // Handle Error State
   if (error) {
     return (
-      <Box className="min-h-screen flex items-center justify-center bg-white">
-        <div className="text-center">
-          <p className="text-red-600 font-semibold">Failed to load dashboard</p>
-          <p className="text-gray-600 text-sm mt-2">{error}</p>
-        </div>
+      <Box className="min-h-screen flex flex-col items-center justify-center bg-white text-slate-800">
+        <Typography variant="h5" color="error" className="font-bold mb-2">
+          Failed to connect to backend
+        </Typography>
+        <Typography variant="body1" className="text-slate-500 mb-4">
+          Ensure your Flask server is running on http://127.0.0.1:5000
+        </Typography>
+        <button 
+          onClick={() => window.location.reload()} 
+          className="px-4 py-2 bg-slate-800 text-white rounded-lg hover:bg-slate-700 transition"
+        >
+          Retry
+        </button>
       </Box>
     );
   }
 
-  if (!data) {
+  // Handle Initial Loading State
+  if (loading && !data) {
     return (
-      <Box className="min-h-screen flex items-center justify-center bg-white">
-        <p className="text-gray-600">No data available</p>
+      <Box className="min-h-screen flex flex-col items-center justify-center bg-white">
+        <CircularProgress style={{ color: '#0F172A' }} size={50} thickness={4} />
+        <Typography variant="body2" className="mt-4 text-slate-500 font-medium">
+          Fetching live market data...
+        </Typography>
       </Box>
     );
   }
