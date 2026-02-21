@@ -47,10 +47,10 @@ export default function DashboardPage() {
 
   if (error) {
     return (
-      <Box className="min-h-screen flex flex-col items-center justify-center bg-white text-slate-800">
-        <Typography variant="h5" color="error" className="font-bold mb-2">Failed to connect to backend</Typography>
-        <Typography variant="body1" className="text-slate-500 mb-4">Ensure your Flask server is running on http://127.0.0.1:5000</Typography>
-        <button onClick={() => window.location.reload()} className="px-4 py-2 bg-slate-800 text-white rounded-lg hover:bg-slate-700 transition">Retry</button>
+      <Box className="min-h-screen flex flex-col items-center justify-center bg-white">
+        <Typography variant="h5" color="error" className="font-bold mb-2">Connection Error</Typography>
+        <Typography variant="body1" className="text-slate-500 mb-4">Ensure your backend is running at {process.env.NEXT_PUBLIC_API_URL}</Typography>
+        <button onClick={() => window.location.reload()} className="px-4 py-2 bg-slate-900 text-white rounded-lg">Retry</button>
       </Box>
     );
   }
