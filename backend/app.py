@@ -10,10 +10,10 @@ import joblib
 
 app = Flask(__name__)
 
-# Enable CORS
+# Enable CORS for production and local development
 try:
     from flask_cors import CORS
-    CORS(app)
+    CORS(app, resources={r"/api/*": {"origins": ["https://portfoliomanagement-gamma.vercel.app", "http://localhost:3000"]}})
 except ImportError:
     @app.after_request
     def after_request(response):
@@ -33,7 +33,6 @@ class PositionalEncoding(nn.Module):
         div_term = torch.exp(torch.arange(0, d_model, 2) * (-np.log(10000.0) / d_model))
         pe[:, 0::2] = torch.sin(position * div_term)
         pe[:, 1::2] = torch.cos(position * div_term)
-        # Registering as buffer for correct state_dict loading
         self.register_buffer('pe', pe.unsqueeze(0))
         
     def forward(self, x):
@@ -96,12 +95,12 @@ def run_live_inference():
     return predicted_mu, close_prices, daily_returns, latest_prices
 
 # ==========================================
-# 3. CORE PORTFOLIO LOGIC
+# 3. PORTFOLIO CALCULATOR
 # ==========================================
 def generate_dashboard_data(risk_level, initial_investment, view_type='days'):
     mu_series, _, daily_returns, latest_prices = run_live_inference()
 
-    # --- AI DECISION MAKING ---
+    # Decision Logic based on Risk Profile
     mu_pos = mu_series.clip(lower=0)
     recent_var = daily_returns.tail(LOOKBACK).var()
     recent_std = daily_returns.tail(LOOKBACK).std()
@@ -118,12 +117,10 @@ def generate_dashboard_data(risk_level, initial_investment, view_type='days'):
 
     target_weights = raw_weights / raw_weights.sum() if raw_weights.sum() != 0 else pd.Series(1.0/len(mu_series), index=mu_series.index)
 
-    # --- DYNAMIC REGIME HEDGING (The "Safety Valve") ---
+    # Continuous Hedging (Dangerous Situation Monitor)
     safe_havens = ['TLT', 'IEF', 'GLD']
     hedge_weights = pd.Series(0.0, index=target_weights.index)
     hedge_weights[safe_havens] = 1.0 / len(safe_havens)
-    
-    # 
     rolling_vol = daily_returns['SPY'].rolling(window=21).std() * np.sqrt(252)
     stress_index = ((rolling_vol - rolling_vol.mean()) / (rolling_vol.std() + 1e-6)).fillna(0)
     hedge_ratio = (stress_index - threshold).clip(lower=0, upper=1.0)
@@ -136,11 +133,9 @@ def generate_dashboard_data(risk_level, initial_investment, view_type='days'):
     spy_ret = daily_returns['SPY'].tail(252)
     port_value = (1 + port_daily_ret).cumprod() * initial_investment
     spy_value = (1 + spy_ret).cumprod() * initial_investment
-    
-    # Individual Asset Trends
     asset_trends = (1 + daily_returns.tail(252)).cumprod() - 1
 
-    # --- RESAMPLING FOR FRONTEND VIEWS ---
+    # Resampling Logic for Frontend Chart Views
     if view_type == 'months':
         try:
             v_port = port_value.resample('ME').last().dropna()
@@ -152,31 +147,26 @@ def generate_dashboard_data(risk_level, initial_investment, view_type='days'):
             v_trends = asset_trends.resample('M').last().dropna()
         
         history = [{"name": d.strftime("%b '%y"), "value": int(v_port[d]), "benchmark": int(v_spy[d])} for d in v_port.index]
-        trends_list = [{"name": d.strftime("%b '%y"), **{col: round(float(v_trends.loc[d, col]) * 100, 2) for col in v_trends.columns}} for d in v_trends.index]
+        trends = [{"name": d.strftime("%b '%y"), **{col: round(float(v_trends.loc[d, col]) * 100, 2) for col in v_trends.columns}} for d in v_trends.index]
     else:
         history = [{"name": d.strftime("%Y-%m-%d"), "value": int(port_value[d]), "benchmark": int(spy_value[d])} for d in port_value.index]
-        trends_list = [{"name": d.strftime("%Y-%m-%d"), **{col: round(float(asset_trends.loc[d, col]) * 100, 2) for col in asset_trends.columns}} for d in asset_trends.index]
+        trends = [{"name": d.strftime("%Y-%m-%d"), **{col: round(float(asset_trends.loc[d, col]) * 100, 2) for col in asset_trends.columns}} for d in asset_trends.index]
 
-    # --- PROFESSIONAL RISK METRICS ---
-    # 
+    # Metrics
     vol_annual = float(port_daily_ret.std() * np.sqrt(252))
     sharpe = float((port_daily_ret.mean() * 252) / (vol_annual + 1e-6))
     max_dd = float(((port_value / port_value.cummax()) - 1.0).min())
     beta = float(np.cov(port_daily_ret, spy_ret)[0, 1] / (np.var(spy_ret) + 1e-6))
 
     current_weights = dynamic_weights.iloc[-1]
-
     return {
         "summary": {
-            "totalValue": int(port_value.iloc[-1]), 
-            "volatility": round(vol_annual*100, 1), 
-            "roi": round(((port_value.iloc[-1]/initial_investment)-1)*100, 1), 
-            "sharpe": round(sharpe, 2),
-            "cash": 1000, 
-            "invested": int(port_value.iloc[-1] - 1000)
+            "totalValue": int(port_value.iloc[-1]), "volatility": round(vol_annual*100, 1), 
+            "roi": round(((port_value.iloc[-1]/initial_investment)-1)*100, 1), "sharpe": round(sharpe, 2),
+            "cash": 1000, "invested": int(port_value.iloc[-1] - 1000)
         },
         "history": history,
-        "trends": trends_list,
+        "trends": trends,
         "allocation": [{"name": k, "value": round(v*100, 1)} for k, v in current_weights.items() if v > 0.01],
         "holdings": [{ "ticker": t, "alloc": round(w*100, 1), "price": round(float(latest_prices.get(t, 0)), 2), "perf": round(float(mu_series.get(t, 0))*100, 1)} 
                     for t, w in current_weights.items() if w > 0.01],
@@ -185,11 +175,8 @@ def generate_dashboard_data(risk_level, initial_investment, view_type='days'):
             {"name": "1Y", "return": round((port_value.iloc[-1]/port_value.iloc[0]-1)*100, 1), "benchmark": round((spy_value.iloc[-1]/spy_value.iloc[0]-1)*100, 1)}
         ],
         "riskMetrics": {
-            "drawdown": round(max_dd * 100, 1), 
-            "volatility": round(vol_annual * 100, 1),
-            "sharpe": round(sharpe, 2), 
-            "beta": round(beta, 2), 
-            "var": round(vol_annual/np.sqrt(252)*1.645*100, 1)
+            "drawdown": round(max_dd * 100, 1), "volatility": round(vol_annual * 100, 1),
+            "sharpe": round(sharpe, 2), "beta": round(beta, 2), "var": round(vol_annual/np.sqrt(252)*1.645*100, 1)
         }
     }
 
@@ -199,13 +186,8 @@ def dashboard():
         risk = request.args.get('risk', 'neutral')
         inv = request.args.get('investment', 100000, type=int)
         view = request.args.get('view', 'days')
-        
-        if inv <= 0:
-            return jsonify({"error": "Capital must be greater than 0"}), 400
-        
         return jsonify(generate_dashboard_data(risk, inv, view))
     except Exception as e:
-        import traceback; traceback.print_exc()
         return jsonify({"error": str(e)}), 500
 
 if __name__ == "__main__":
