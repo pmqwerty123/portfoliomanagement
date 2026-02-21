@@ -199,6 +199,10 @@ def dashboard():
         risk = request.args.get('risk', 'neutral')
         inv = request.args.get('investment', 100000, type=int)
         view = request.args.get('view', 'days')
+        
+        if inv <= 0:
+            return jsonify({"error": "Capital must be greater than 0"}), 400
+        
         return jsonify(generate_dashboard_data(risk, inv, view))
     except Exception as e:
         import traceback; traceback.print_exc()

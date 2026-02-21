@@ -9,30 +9,43 @@ import ReturnsBarChart from '@/components/ReturnsBarChart';
 import MarketTrendsChart from '@/components/MarketTrendsChart';
 import HoldingsHeatmap from '@/components/HoldingsHeatmap';
 import RiskMetrics from '@/components/RiskMetrics';
-import { CircularProgress, Box, Typography } from '@mui/material';
+import { CircularProgress, Box, Typography, Snackbar, Alert } from '@mui/material';
 
 export default function DashboardPage() {
   const [investment, setInvestment] = useState(100000);
   const [risk, setRisk] = useState('neutral');
-  const [view, setView] = useState('days'); // Keeps state for the toggle
+  const [view, setView] = useState('days');
   const [data, setData] = useState(null);
-  const [error, setError] = useState(false);
+  const [showNotification, setShowNotification] = useState(false);
+  const [notificationMessage, setNotificationMessage] = useState('');
+  const [notificationType, setNotificationType] = useState('error');
   const [loading, setLoading] = useState(true);
 
   const fetchDashboardData = useCallback(async () => {
     setLoading(true);
     try {
-      setError(false);
       // Added &view=${view} to satisfy the new backend requirement
       const response = await fetch(`http://127.0.0.1:5000/api/dashboard?investment=${investment}&risk=${risk}&view=${view}`);
       
-      if (!response.ok) throw new Error('Network response was not ok');
+      if (!response.ok) {
+        const errorData = await response.json();
+        if (response.status === 400 && errorData.error === 'Capital must be greater than 0') {
+          setNotificationMessage('Capital must be greater than 0. Please enter a valid amount.');
+        } else {
+          setNotificationMessage('Failed to connect to backend. Ensure your Flask server is running.');
+        }
+        setNotificationType('error');
+        setShowNotification(true);
+        return;
+      }
       
       const result = await response.json();
       setData(result);
     } catch (err) {
       console.error("Failed to fetch data:", err);
-      setError(true);
+      setNotificationMessage('Network error. Please try again.');
+      setNotificationType('error');
+      setShowNotification(true);
     } finally {
       setLoading(false);
     }
@@ -44,16 +57,6 @@ export default function DashboardPage() {
     }, 500);
     return () => clearTimeout(timeout);
   }, [fetchDashboardData]);
-
-  if (error) {
-    return (
-      <Box className="min-h-screen flex flex-col items-center justify-center bg-white text-slate-800">
-        <Typography variant="h5" color="error" className="font-bold mb-2">Failed to connect to backend</Typography>
-        <Typography variant="body1" className="text-slate-500 mb-4">Ensure your Flask server is running on http://127.0.0.1:5000</Typography>
-        <button onClick={() => window.location.reload()} className="px-4 py-2 bg-slate-800 text-white rounded-lg hover:bg-slate-700 transition">Retry</button>
-      </Box>
-    );
-  }
 
   if (loading && !data) {
     return (
@@ -97,6 +100,21 @@ export default function DashboardPage() {
           <RiskMetrics metrics={data.riskMetrics} />
         </div>
       </main>
+
+      <Snackbar
+        open={showNotification}
+        autoHideDuration={5000}
+        onClose={() => setShowNotification(false)}
+        anchorOrigin={{ vertical: 'bottom', horizontal: 'right' }}
+      >
+        <Alert
+          onClose={() => setShowNotification(false)}
+          severity={notificationType}
+          sx={{ width: '100%' }}
+        >
+          {notificationMessage}
+        </Alert>
+      </Snackbar>
     </div>
   );
 }
